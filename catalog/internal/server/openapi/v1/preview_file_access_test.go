@@ -184,3 +184,79 @@ func TestPreviewCatalogSourcePathMode(t *testing.T) {
 		})
 	}
 }
+
+func TestPreviewCatalogSourceRemovesTempFiles(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+	t.Setenv("TEMP", tmpDir)
+	t.Setenv("TMP", tmpDir)
+
+	versions := []struct {
+		name    string
+		handler http.Handler
+	}{
+		{
+			name: "v1",
+			handler: v1.NewRouter(v1.NewModelCatalogServiceAPIController(
+				v1.NewModelCatalogServiceAPIService(nil, nil, nil, nil, nil, nil))),
+		},
+		{
+			name: "v1alpha1",
+			handler: v1alpha1.NewRouter(v1alpha1.NewModelCatalogServiceAPIController(
+				v1alpha1.NewModelCatalogServiceAPIService(nil, nil, nil, nil, nil, nil))),
+		},
+	}
+
+	cases := []struct {
+		name       string
+		query      string
+		expectCode int
+	}{
+		{
+			name:       "valid stateless preview",
+			query:      "",
+			expectCode: http.StatusOK,
+		},
+		{
+			name:       "early validation error on invalid filterStatus",
+			query:      "?filterStatus=invalid",
+			expectCode: http.StatusBadRequest,
+		},
+		{
+			name:       "early validation error on invalid pageSize",
+			query:      "?pageSize=not-a-number",
+			expectCode: http.StatusBadRequest,
+		},
+	}
+
+	for _, version := range versions {
+		for _, tc := range cases {
+			t.Run(version.name+"/"+tc.name, func(t *testing.T) {
+				var body bytes.Buffer
+				writer := multipart.NewWriter(&body)
+
+				part, err := writer.CreateFormFile("config", "config.yaml")
+				require.NoError(t, err)
+				_, err = part.Write([]byte("type: yaml\n"))
+				require.NoError(t, err)
+
+				part, err = writer.CreateFormFile("catalogData", "catalog.yaml")
+				require.NoError(t, err)
+				_, err = part.Write([]byte("models:\n  - name: test-model\n"))
+				require.NoError(t, err)
+				require.NoError(t, writer.Close())
+
+				req := httptest.NewRequest(http.MethodPost, "/api/model_catalog/"+version.name+"/sources/preview"+tc.query, &body)
+				req.Header.Set("Content-Type", writer.FormDataContentType())
+				rec := httptest.NewRecorder()
+				version.handler.ServeHTTP(rec, req)
+
+				require.Equal(t, tc.expectCode, rec.Code, rec.Body.String())
+
+				entries, err := os.ReadDir(tmpDir)
+				require.NoError(t, err)
+				require.Empty(t, entries, "expected all multipart temp files in %s to be removed", tmpDir)
+			})
+		}
+	}
+}
